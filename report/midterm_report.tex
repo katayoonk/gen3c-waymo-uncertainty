@@ -1,0 +1,294 @@
+\documentclass{article}
+
+% NeurIPS 2025 style
+\usepackage[preprint]{neurips_2025}
+
+\usepackage[utf8]{inputenc}
+\usepackage[T1]{fontenc}
+\usepackage{hyperref}
+\usepackage{url}
+\usepackage{booktabs}
+\usepackage{amsfonts}
+\usepackage{nicefrac}
+\usepackage{microtype}
+\usepackage{xcolor}
+\usepackage{amsmath}
+\usepackage{amssymb}
+\usepackage{graphicx}
+\usepackage{enumitem}
+
+\title{Temporal Video Completion via LoRA Fine-Tuning of 3D-Aware World Models}
+
+\author{
+  [Author Name] \\
+  Department of Computer Science \\
+  [University Name] \\
+  \texttt{[email]} \\
+}
+
+\begin{document}
+
+\maketitle
+
+\begin{abstract}
+Video streams across many real-world domains---surveillance, autonomous driving, aerial imaging, broadcast media, and remote sensing---frequently contain temporal gaps caused by transmission dropouts, sensor failures, or intentional data redaction.
+These contiguous uninformative (black) frame segments disrupt downstream perception and analysis pipelines.
+Existing video diffusion models, when conditioned on such missing frames, produce a \emph{dimming artifact}: a global brightness collapse driven by zero-valued conditioning signals rather than plausible scene content.
+We propose to address this failure mode by fine-tuning GEN3C~\cite{gen3c2025}, a 3D-informed world-consistent video generation model, using Low-Rank Adaptation (LoRA)~\cite{hu2022lora} via the PEFT framework~\cite{peft}.
+Our approach reframes missing-frame regions as \emph{unknown-mask} conditioning rather than all-zero inputs, and fine-tunes the temporal attention layers to generate geometrically plausible content anchored by the 3D point-cloud cache maintained by GEN3C.
+We validate the pipeline end-to-end using UAV footage as a representative test case: we reproduce the dimming artifact, successfully run the full 3D rendering and diffusion inference pipeline, and identify the precise conditioning mechanism responsible for the artifact.
+The midterm findings confirm the technical feasibility of the proposed approach for general-purpose temporal video completion.
+\end{abstract}
+
+%-----------------------------------------------------------------------
+\section{Revised Project Proposal}
+%-----------------------------------------------------------------------
+
+\subsection{Research Problem}
+
+We address the problem of \textbf{temporal video completion}: given a video $\mathbf{V} \in \mathbb{R}^{T \times H \times W \times 3}$ in which a contiguous subset of frames $\mathcal{U} \subset \{1,\ldots,T\}$ are uninformative (black, zero-valued), the goal is to generate plausible, geometrically consistent content for the unknown frames conditioned on the known frames $\{v_t : t \notin \mathcal{U}\}$.
+
+Formally, let $m_t \in \{0, 1\}$ denote a binary frame-level mask ($m_t = 1$ if frame $t$ is known, $m_t = 0$ otherwise). The task is to learn a model
+\[
+p_\theta(\mathbf{V}_{\mathcal{U}} \mid \mathbf{V}_{\mathcal{K}},\ \mathbf{W},\ \tau)
+\]
+where $\mathbf{V}_{\mathcal{K}} = \{v_t : m_t = 1\}$ are known frames, $\mathbf{W}$ are 3D-warped rendering cues derived from the known frames, and $\tau$ is a text prompt.
+
+\subsection{Motivation and Importance}
+
+Temporal gaps in video streams arise across many domains: wireless transmission packet loss in UAV and satellite feeds, sensor failures in autonomous vehicle cameras, deliberate privacy redaction in shared footage, and storage corruption in surveillance systems. In all cases, downstream tasks—object tracking, trajectory reconstruction, scene understanding, anomaly detection—fail catastrophically when frames are missing. Post-processing restoration is thus broadly applicable and operationally critical.
+
+Existing video inpainting methods either (a) operate on spatial masks within a single frame (image inpainting), failing to exploit temporal context, or (b) perform interpolation between two known anchor frames, which is only viable for short gaps. Large temporal gaps (e.g., 20--60 frames at 24 fps = 0.8--2.5 seconds) require genuine \emph{generative} completion that is both temporally coherent and geometrically consistent with the 3D scene.
+
+In this work, we use UAV drone footage as a representative and challenging test case: drone videos exhibit strong 3D structure (depth variation, camera motion) and are frequently subject to wireless dropout. The same methodology directly extends to autonomous driving cameras, surveillance networks, and any video domain where camera poses can be estimated.
+
+\subsection{Proposed Solution}
+
+We propose to fine-tune GEN3C using LoRA to learn the mapping from a mixed known/unknown conditioning signal to a fully completed video. GEN3C is uniquely suited because it explicitly maintains a 3D point-cloud cache $\mathcal{C}$ of scene geometry derived from known frames, and renders this cache to provide warped conditioning images $\hat{v}_t^{\text{warp}}$ and associated masks $\hat{m}_t^{\text{warp}} \in [0,1]$ for all target frames—including those that are ``missing.'' This means that even for unknown frames, GEN3C can synthesize a geometric prior from the camera trajectory, which we use as the conditioning signal rather than a zero tensor.
+
+The key modification is in the conditioning encoding: instead of setting $v_t = \mathbf{0}$ and $m_t = 0$ for unknown frames (which causes dimming), we provide $v_t = \hat{v}_t^{\text{warp}}$ (the rendered 3D projection) and $m_t = \hat{m}_t^{\text{warp}}$ (the coverage mask of the rendered projection). Fine-tuning teaches the model to complete occluded and novel-view regions in a manner consistent with the scene geometry.
+
+%-----------------------------------------------------------------------
+\section{Related Work}
+%-----------------------------------------------------------------------
+
+\paragraph{Video inpainting and temporal completion.}
+Classical video inpainting methods~\cite{wang2023videocomposer} fill spatial masks within individual frames, exploiting optical flow or patch-based matching to propagate texture from neighbouring frames. While effective for small spatial holes, these approaches fail for contiguous temporal gaps where multiple consecutive frames are entirely missing, as there is no adjacent pixel-level signal to propagate.
+
+\paragraph{Video generation and diffusion models.}
+Latent diffusion models for video generation~\cite{blattmann2023svd} have demonstrated strong temporal coherence and high visual quality on short clips. Stable Video Diffusion~\cite{blattmann2023svd} conditions generation on a single anchor image and produces smooth motion extrapolation. However, these models lack an explicit 3D scene representation, making them prone to geometric inconsistencies under large camera motions and unable to recover structure occluded in the anchor frame.
+
+\paragraph{3D-aware world models.}
+GEN3C~\cite{gen3c2025} addresses the geometric consistency limitation by coupling a diffusion backbone with a persistent 3D point-cloud cache. Unlike pixel-space or latent-space conditioning, the 3D cache renders geometrically accurate warp projections for any target camera pose, even frames with no direct pixel observations. This makes GEN3C uniquely suited for temporal completion: the warp rendering provides a structural prior for missing frames without requiring adjacent observations. Our work is the first, to our knowledge, to exploit this property specifically for temporal gap-filling via fine-tuning.
+
+%-----------------------------------------------------------------------
+\section{Methods}
+%-----------------------------------------------------------------------
+
+\subsection{Background: GEN3C Architecture}
+
+GEN3C~\cite{gen3c2025} builds on the Cosmos-Predict1-7B diffusion transformer~\cite{cosmos2025} and adds a 3D conditioning pathway. At inference time:
+
+\begin{enumerate}[leftmargin=*, itemsep=2pt]
+\item \textbf{Depth estimation.} A monocular depth estimator (MoGe~\cite{piccinelli2024moge} or DepthAnythingV2~\cite{yang2024depthanythingv2}) predicts per-pixel depth $D_t \in \mathbb{R}^{H \times W}$ for each known frame.
+\item \textbf{3D cache construction.} Pixels are unprojected to 3D using camera intrinsics $K$ and extrinsics $[R_t | \mathbf{t}_t]$ (from GPS/IMU metadata or estimated), forming a point cloud $\mathcal{C} = \{(\mathbf{p}_i, \mathbf{c}_i)\}$.
+\item \textbf{3D warping.} For each target frame $t'$, the cache is rendered to produce a warped image $\hat{v}_{t'}^{\text{warp}} \in \mathbb{R}^{3 \times H \times W}$ and a coverage mask $\hat{m}_{t'}^{\text{warp}} \in [0,1]^{H \times W}$ indicating which pixels have 3D support.
+\item \textbf{Conditional generation.} The diffusion model receives $(\hat{v}_{t'}^{\text{warp}}, \hat{m}_{t'}^{\text{warp}}, \tau)$ and generates the output video.
+\end{enumerate}
+
+The conditioning is injected via extra input channels: the model's input tensor is extended from the base video latent channels to include the concatenated warp image and mask, giving 81 total input channels in the Gen3C-Cosmos-7B variant.
+
+\subsection{The Dimming Artifact}
+
+A key finding of our preliminary experiments is the \emph{dimming artifact}: when black frames are naively substituted for unknown frames (i.e., $v_t = \mathbf{0}$, $m_t = 0$), the model interprets zero-valued pixels as absence of any 3D geometry, causing the diffusion process to regress toward a low-energy (dark) solution. Specifically, zero conditioning masks $\hat{m}_t^{\text{warp}} = 0$ pass through the tokenizer unchanged, providing no spatial signal to the cross-attention layers. The result is a globally dimmed video that retains only coarse low-frequency scene structure.
+
+This is not a model deficiency per se but a \emph{conditioning mismatch}: the model was trained with warped renderings from real 3D geometry, not with deliberately zeroed inputs.
+
+\subsection{3D Rendering Pipeline}
+
+We use a two-stage pipeline built on top of the GEN3C inference infrastructure~\cite{gen3c2025}:
+
+\paragraph{Stage 1: Render warp tensors.} Given input video frames $\{v_t\}$ with per-frame camera pose metadata (GPS/IMU, SfM, or SLAM), we:
+\begin{enumerate}[leftmargin=*, itemsep=2pt]
+\item Parse pose matrices $T_t \in \mathbb{R}^{4 \times 4}$ (world-to-camera) from metadata JSON files via \texttt{load\_map\_to\_camera\_tf\_matrix}.
+\item Estimate per-frame depth using MoGe.
+\item Build a 4D point-cloud cache and render warped frames for all $T$ target frames using the \texttt{Cache4D} renderer with Warp GPU rasterization.
+\item Save $\hat{V}^{\text{warp}} \in \mathbb{R}^{1 \times T \times 1 \times 3 \times H \times W}$ and $\hat{M}^{\text{warp}} \in \mathbb{R}^{1 \times T \times 1 \times 1 \times H \times W}$.
+\end{enumerate}
+
+\paragraph{Stage 2: Diffusion inference.} The \texttt{diffusion\_only.py} script loads $\hat{V}^{\text{warp}}$ and $\hat{M}^{\text{warp}}$, encodes them through the GEN3C conditioning encoder, and runs the diffusion denoising loop conditioned on the text prompt $\tau$ and the first frame anchor $v_1$.
+
+We verified this pipeline end-to-end on a UAV video clip (121 frames, 1280$\times$720 resolution) with a zoom-in camera trajectory, confirming correct tensor shapes and plausible visual completions.
+
+\subsection{LoRA Fine-Tuning Formulation}
+
+Let $W_0 \in \mathbb{R}^{d \times k}$ be a pre-trained weight matrix in a transformer attention layer. LoRA~\cite{hu2022lora} represents the weight update as:
+\[
+W = W_0 + \Delta W = W_0 + B A, \quad B \in \mathbb{R}^{d \times r},\ A \in \mathbb{R}^{r \times k},\ r \ll \min(d, k).
+\]
+During fine-tuning, $W_0$ is frozen and only $A, B$ are learned. We target the query, key, value, and output projection matrices in the temporal attention blocks of the DiT backbone, which are responsible for inter-frame consistency.
+
+The training objective follows the standard diffusion loss:
+\[
+\mathcal{L} = \mathbb{E}_{t, \mathbf{x}_0, \boldsymbol{\epsilon}} \left[ \left\| \boldsymbol{\epsilon} - \boldsymbol{\epsilon}_\theta(\mathbf{x}_t,\ t,\ c_{\text{3D}},\ \tau) \right\|^2 \right]
+\]
+where $\mathbf{x}_t$ is the noisy latent at diffusion step $t$, $\boldsymbol{\epsilon} \sim \mathcal{N}(0, I)$, and $c_{\text{3D}} = (\hat{V}^{\text{warp}}, \hat{M}^{\text{warp}})$ is the 3D conditioning.
+
+Training examples are constructed as \emph{augmented triplets}: $(V_{\text{input}},\ M_{\text{mask}},\ V_{\text{target}})$ where $V_{\text{input}}$ has a subset of frames replaced by 3D-rendered warps (simulating the inference-time conditioning), $M_{\text{mask}}$ indicates which frames are ``unknown,'' and $V_{\text{target}}$ is the original complete video.
+
+\subsection{Dataset Preparation}
+
+Training data is prepared from video sequences with available camera pose metadata. The pipeline is domain-agnostic: any video source with per-frame pose estimates is compatible. Concretely, for each clip we:
+\begin{enumerate}[leftmargin=*, itemsep=2pt]
+\item Extract 121-frame clips from video sequences with per-frame camera pose metadata (GPS/IMU or estimated).
+\item Run the Stage 1 rendering pipeline to generate $(\hat{V}^{\text{warp}}, \hat{M}^{\text{warp}})$ for each clip.
+\item Generate text descriptions using a captioning model or fixed descriptive prompts (e.g., ``aerial video of an outdoor scene with forward camera motion'').
+\item Store as \texttt{(video.mp4, warp\_images.pt, warp\_masks.pt, prompt.txt)} tuples.
+\end{enumerate}
+
+For the fine-tuning pilot, we use a single 121-frame UAV clip to verify the forward/backward pass. The full training set will comprise multiple clips across varying trajectories (zoom-in, zoom-out, pan, source-to-target) and, where available, additional video domains.
+
+\subsection{Implementation Details}
+
+\begin{itemize}[leftmargin=*, itemsep=2pt]
+\item \textbf{Base model}: Cosmos-Predict1-7B-Video2World (7B parameters, DiT backbone).
+\item \textbf{LoRA rank}: $r = 16$; target modules: \texttt{to\_q}, \texttt{to\_k}, \texttt{to\_v}, \texttt{to\_out} in temporal attention layers.
+\item \textbf{PEFT framework}: Hugging Face PEFT library~\cite{peft}.
+\item \textbf{Hardware}: NVIDIA A100 80GB GPU (single GPU for pilot; 8-GPU setup for full training).
+\item \textbf{Optimizer}: AdamW, lr $= 1\times10^{-4}$, weight decay $= 0.01$.
+\item \textbf{Resolution}: $704 \times 1280$, 121 frames per clip.
+\item \textbf{Depth estimator}: MoGe~\cite{piccinelli2024moge} (ViT-L backbone).
+\end{itemize}
+
+%-----------------------------------------------------------------------
+\section{Discussion}
+%-----------------------------------------------------------------------
+
+\subsection{Novelty}
+
+The key novelties of this work are:
+
+\begin{enumerate}[leftmargin=*, itemsep=3pt]
+\item \textbf{3D-grounded temporal inpainting.} Unlike prior video inpainting methods that operate purely in pixel space, our approach leverages an explicit 3D point-cloud cache to synthesize geometrically consistent completions. The rendered warps provide a structural prior even for frames with no direct pixel observations, anchoring the diffusion process to scene geometry.
+
+\item \textbf{Conditioning mismatch diagnosis.} We identify and characterize the dimming artifact as a systematic failure of zero-valued conditioning in world-model video generation. To our knowledge, this has not been formally analyzed. Our fix—replacing zero conditioning with rendered 3D projections—is principled and applicable to any 3D-aware video diffusion model.
+
+\item \textbf{LoRA fine-tuning for missing-frame conditioning.} We adapt a 7B-parameter world model to the specific task of missing-frame completion using only $\sim$0.1\% additional parameters via LoRA, making the approach computationally tractable on a single A100 GPU.
+
+  \item \textbf{Domain-agnostic formulation.} While we validate on UAV footage, the method is formulated generally: any video with estimable camera poses (via GPS/IMU, SfM, or SLAM) and a monocular depth estimator can use this pipeline. This covers autonomous driving, surveillance, satellite video, and broadcast media.
+\end{enumerate}
+
+\subsection{Advantages}
+
+\begin{itemize}[leftmargin=*, itemsep=2pt]
+\item \textbf{Geometric consistency}: 3D warping ensures that completed frames are consistent with the camera trajectory and scene structure, unlike purely temporal interpolation.
+\item \textbf{Scalability}: LoRA fine-tuning requires significantly less compute than full fine-tuning, and the approach can be applied to any future 3D-aware video model (e.g., DiffusionAsShader~\cite{gu2025das}).
+\item \textbf{Flexibility in gap length}: Unlike interpolation-based methods, the generative approach handles arbitrarily long missing segments by conditioning on 3D geometry rather than adjacent frames alone.
+\end{itemize}
+
+\subsection{Limitations}
+
+\begin{itemize}[leftmargin=*, itemsep=2pt]
+\item \textbf{Depth estimation accuracy}: MoGe provides monocular depth estimates, which can be inaccurate for textureless regions (sky, flat surfaces, reflective materials). Depth errors propagate to the 3D warp and degrade conditioning quality, particularly in scenes with large homogeneous areas.
+  \item \textbf{Camera pose dependency}: The rendering pipeline requires per-frame camera poses. When GPS/IMU metadata is unavailable (e.g., indoor cameras, archival footage), poses must be estimated via SLAM or Structure-from-Motion (SfM), introducing additional error and computational overhead.
+  \item \textbf{Training data diversity}: The pilot training dataset contains only one 121-frame clip from a single domain (UAV). Generalization to other video types (indoor, driving, broadcast) will require broader multi-domain training data.
+\item \textbf{Fixed clip length}: GEN3C generates exactly 121 frames per inference. Handling variable-length gaps or longer videos requires sliding-window inference with careful stitching.
+\item \textbf{Training code availability}: GEN3C's official training code has not been released (see GitHub Issue \#29~\cite{gen3c_issue29}). We reconstruct the training loop from the inference code and the Cosmos-Predict1 training infrastructure, which may introduce subtle discrepancies.
+\end{itemize}
+
+\subsection{Current Progress and Next Steps}
+
+As of the midterm, we have:
+\begin{itemize}[leftmargin=*, itemsep=2pt]
+\item Reproduced the dimming artifact with controlled black-frame inputs.
+\item Successfully run the full 3D rendering + diffusion inference pipeline on a UAV video clip (121 frames).
+\item Identified the LoRA configuration compatible with the Cosmos-Predict1-7B-Video2World checkpoint.
+\item Verified that the PEFT-extended model loads correctly and forward-passes without errors.
+\end{itemize}
+
+Remaining work for the final report:
+\begin{enumerate}[leftmargin=*, itemsep=2pt]
+\item Complete the LoRA fine-tuning pilot (1--100 iterations) and verify loss decreases.
+\item Expand training data to 5--10 video clips (UAV and potentially other domains).
+\item Run quantitative evaluation: PSNR, SSIM, LPIPS on held-out clips.
+\item Compare against baselines: (a) zero-mask conditioning (current GEN3C default), (b) nearest-frame duplication, (c) DiffusionAsShader~\cite{gu2025das}.
+\item Qualitative analysis of 3D consistency via reprojection error.
+\item Test generalization to a second video domain beyond UAV footage.
+\end{enumerate}
+
+\subsection{Tentative Timeline (5 Weeks Remaining)}
+
+\begin{center}
+\begin{tabular}{lll}
+\toprule
+\textbf{Week} & \textbf{Dates} & \textbf{Milestones} \\
+\midrule
+Week 1 & Feb 22 -- Mar 1  & LoRA pilot training; verify loss convergence; fix OOM issues \\
+Week 2 & Mar 2 -- Mar 8   & Expand dataset (5+ clips); full training run (100--500 iterations) \\
+Week 3 & Mar 9 -- Mar 15  & Qualitative evaluation on held-out drone clips; tune LoRA rank \\
+Week 4 & Mar 16 -- Mar 22 & Quantitative evaluation (PSNR/SSIM/LPIPS); baseline comparisons \\
+Week 5 & Mar 23 -- Mar 28 & Final report writing; video demos; code cleanup and documentation \\
+\bottomrule
+\end{tabular}
+\end{center}
+
+%-----------------------------------------------------------------------
+\section*{References}
+%-----------------------------------------------------------------------
+
+\begin{thebibliography}{10}
+
+\bibitem{gen3c2025}
+NVIDIA Research.
+\newblock {GEN3C}: 3D-informed world-consistent video generation.
+\newblock \url{https://github.com/nv-tlabs/GEN3C}, 2025.
+
+\bibitem{cosmos2025}
+NVIDIA Research.
+\newblock Cosmos: A world foundation model platform for physical AI.
+\newblock \emph{arXiv preprint arXiv:2501.03575}, 2025.
+
+\bibitem{hu2022lora}
+Edward~J. Hu, Yelong Shen, Phillip Wallis, Zeyuan Allen-Zhu, Yuanzhi Li, Shean Wang, Lu Wang, and Weizhu Chen.
+\newblock {LoRA}: Low-rank adaptation of large language models.
+\newblock In \emph{International Conference on Learning Representations (ICLR)}, 2022.
+
+\bibitem{peft}
+Sourab Mangrulkar, Sylvain Gugger, Lysandre Debut, Younes Belkada, Sayak Paul, and Benjamin Bossan.
+\newblock {PEFT}: State-of-the-art parameter-efficient fine-tuning methods.
+\newblock \url{https://github.com/huggingface/peft}, 2022.
+
+\bibitem{piccinelli2024moge}
+Luigi Piccinelli, Christos Sakaridis, Yung-Hsu Yang, Mattia Segu, Siyuan Li, Wenjie Luo, and Luc Van Gool.
+\newblock {MoGe}: Unlocking accurate monocular geometry estimation for open-domain images with optimal training supervision.
+\newblock \emph{arXiv preprint arXiv:2410.19115}, 2024.
+
+\bibitem{yang2024depthanythingv2}
+Lihe Yang, Bingyi Kang, Zilong Huang, Zhen Zhao, Xiaogang Xu, Jiashi Feng, and Hengshuang Zhao.
+\newblock Depth anything v2.
+\newblock \emph{arXiv preprint arXiv:2406.09414}, 2024.
+
+\bibitem{gu2025das}
+Zekai Gu, Rui Yan, Jiahao Lu, Peng Li, Zhiyang Dou, Chenyang Si, Zhen Dong, Qifeng Liu, Cheng Lin, Ziwei Liu, Wenping Wang, and Yuan Liu.
+\newblock Diffusion as shader: 3D-aware video diffusion for versatile video generation control.
+\newblock \emph{arXiv preprint arXiv:2501.03847}, 2025.
+
+\bibitem{blattmann2023svd}
+Andreas Blattmann, Tim Dockhorn, Sumith Kulal, Daniel Mendelevitch, Maciej Kilian, Dominik Lorenz, Yam Levi, Zion English, Vikram Voleti, Adam Letts, Varun Jampani, and Robin Rombach.
+\newblock Stable video diffusion: Scaling latent video diffusion models to large datasets.
+\newblock \emph{arXiv preprint arXiv:2311.15127}, 2023.
+
+\bibitem{wang2023videocomposer}
+Xiang Wang, Hangjie Yuan, Shiwei Zhang, Dayou Chen, Jiuniu Wang, Yingya Zhang, Yuwei Guo, Deli Zhao, and Jingren Zhou.
+\newblock {VideoComposer}: Compositional video synthesis with motion controllability.
+\newblock In \emph{Advances in Neural Information Processing Systems (NeurIPS)}, 2023.
+
+\bibitem{gen3c_issue29}
+Kin-Zhang.
+\newblock Training \& evaluation code.
+\newblock \emph{GitHub Issue \#29, nv-tlabs/GEN3C}, 2025.
+\newblock \url{https://github.com/nv-tlabs/GEN3C/issues/29}.
+
+\end{thebibliography}
+
+\end{document}
