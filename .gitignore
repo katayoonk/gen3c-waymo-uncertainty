@@ -1,6 +1,9 @@
+report/
+
 Data/
 datasets/
 checkpoints/
+checkpoints
 outputs/
 logs/
 test_results/
